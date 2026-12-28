@@ -1,0 +1,119 @@
+/*
+  budget: how many new tries a whole program may make. When a service is down, every
+  process tries again at once, and the service gets several times its usual work at
+  the worst moment. With a budget the new tries stay a small part of the first ones.
+
+  One number for all processes: the moment at which the budget is full again. A new
+  try moves it further away, a first try and the time bring it closer. As it's one
+  number, two processes never spend the same place.
+*/
+
+import shared
+import time
+
+let MINUTE = 60_000_000_000
+
+type Budget {
+  private full_at: shared.Number
+  // Of 100 first tries, how many new ones they allow.
+  private part: Int = 20
+  // What there is besides, for quiet times: some at once, and some each minute.
+  private spare: Int = 50
+  private by_time: Int = 60
+  private now: (fn() -> Int)? = none
+
+  // For 100 first tries, so many new ones. 20 unless you say otherwise.
+  fn percent(self, n: Int) -> Budget {
+    var b = fresh(self)
+    b.part = in_range(n, 0, 1_000, "the percentage")
+    b
+  }
+
+  // How many new tries can come at once. 50 unless you say otherwise.
+  fn at_once(self, n: Int) -> Budget {
+    var b = fresh(self)
+    b.spare = in_range(n, 1, 1_000_000, "the new tries at once")
+    b
+  }
+
+  // How many come back each minute, also when there are no first tries. 60 unless you
+  // say otherwise.
+  fn per_minute(self, n: Int) -> Budget {
+    var b = fresh(self)
+    b.by_time = in_range(n, 1, 1_000_000, "the new tries of a minute")
+    b
+  }
+
+  // Another clock, in milliseconds, for tests.
+  fn clock(self, now_ms: fn() -> Int) -> Budget {
+    var b = fresh(self)
+    b.now = now_ms
+    b
+  }
+
+  // Counts a first try. A policy with this budget does it by itself.
+  fn earn(self) {
+    let more = self.one() * self.part / 100
+    while true {
+      let at = self.full_at.get()
+      let now = self.clock_ns()
+      if at <= now {
+        return
+      }
+      if self.full_at.swap(at, at - more > now ? at - more : now) {
+        return
+      }
+    }
+  }
+
+  // Takes a new try from the budget, if there is one left. A policy does it by itself.
+  fn spend(self) -> Bool {
+    while true {
+      let at = self.full_at.get()
+      let now = self.clock_ns()
+      let next = (at > now ? at : now) + self.one()
+      if next - now > self.spare * self.one() {
+        return false
+      }
+      if self.full_at.swap(at, next) {
+        return true
+      }
+    }
+  }
+
+  // How many new tries are left now.
+  fn left(self) -> Int {
+    let owed = self.full_at.get() - self.clock_ns()
+    owed <= 0 ? self.spare : (self.spare * self.one() - owed) / self.one()
+  }
+
+  // The time that one new try takes to come back.
+  private fn one(self) -> Int {
+    MINUTE / self.by_time
+  }
+
+  private fn clock_ns(self) -> Int {
+    match self.now {
+      some(now) -> now() * 1_000_000
+      none -> time.now_ns()
+    }
+  }
+}
+
+fn make() -> Budget {
+  Budget(shared.number(0))
+}
+
+// Other settings count for themselves.
+private fn fresh(b: Budget) -> Budget {
+  var out = b
+  out.full_at = shared.number(0)
+  out
+}
+
+private fn in_range(n: Int, least: Int, most: Int, what: String) -> Int {
+  if n < least or n > most {
+    panic("retry: {what} of a budget goes from {least} to {most}, not {n}")
+  }
+  n
+}

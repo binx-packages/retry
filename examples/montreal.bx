@@ -1,0 +1,47 @@
+/*
+  montreal: a cafe asks a delivery service that has a bad morning.
+
+    binx run montreal.bx
+*/
+
+import retry
+import shared
+
+// The service: down for the first two calls, then busy, then fine.
+fn ask_courier(calls: shared.Number) -> String! {
+  match calls.add(1) {
+    1, 2 -> Unavailable("the couriers don't answer")
+    3 -> {
+      // What a web server says with "429" and "Retry-After: 1".
+      retry.check_status(429, "1")?
+      ""
+    }
+    _ -> "a courier comes to the Plateau in 20 minutes"
+  }
+}
+
+fn main() -> ! {
+  // One budget and one breaker for the service, for all processes.
+  let budget = retry.budget().percent(20)
+  let breaker = retry.breaker().after_failures(3).rest(30_000).notice(fn(was, now) {
+    print("  the breaker goes from {was.text()} to {now.text()}")
+  })
+  let policy = retry.exponential(100).tries(5).within(30_000).budget(budget).notice(fn(a) {
+    print("  {a.error.message}: again in {a.pause_ms} ms")
+  })
+
+  // It works in the end.
+  let calls = shared.number(0)
+  print("ordering")
+  print(policy.run(fn() => ask_courier(calls)))
+
+  // What can't get better isn't tried again.
+  print("ordering for an address that doesn't exist")
+  let wrong = policy.run(fn() -> String! => NotFound("no such street in Montreal")) catch e { "  given up: {e.message}" }
+  print(wrong)
+
+  // A service that is really down: after three failures nobody asks it.
+  print("ordering while the service is down")
+  let down = policy.breaker(breaker).run(fn() -> String! => Unavailable("no answer")) catch e { "  given up: {e.message}" }
+  print(down)
+}

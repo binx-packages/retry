@@ -1,0 +1,149 @@
+/*
+  retry_after: which answers of a web server are worth another try, and when. It
+  takes the status and the text of the header, so it needs no `http`.
+*/
+
+import rules.marks
+import rules.pauses
+import time
+
+/*
+  Fails for an answer that is worth another try, and passes all others: 408 (it took
+  too long), 429 (too many requests), and 500 and above, without 501 (the server
+  doesn't have this method). The failure has the wait that the server asks for.
+
+    policy.run(fn() -> http.Response! {
+      let r = http.get(url)?
+      retry.check_status(r.code, r.header_of("retry-after") ?? "")?
+      r
+    })
+*/
+fn check_status(code: Int, retry_after: String) -> ! {
+  if not is_worth_it(code) {
+    return
+  }
+
+  var fields = {"status": "{code}"}
+  match wait_of(retry_after) {
+    some(ms) -> fields[marks.WAIT] = "{ms}"
+    none -> {}
+  }
+  return Unavailable("the server answered {code}", fields)
+}
+
+fn is_worth_it(code: Int) -> Bool {
+  code == 0 or code == 408 or code == 429 or (code >= 500 and code != 501)
+}
+
+/*
+  A Retry-After header in milliseconds: "120", in seconds, or a date like
+  "Fri, 31 Dec 1999 23:59:59 GMT". 0 for a date that has passed, `none` for what is
+  neither.
+*/
+fn wait_of(header: String) -> Int? {
+  wait_at(header, time.now())
+}
+
+// The same for another moment than now.
+fn wait_at(header: String, now: time.Time) -> Int? {
+  let text = header.trim()
+  if text != "" and are_digits(text) {
+    // More than 12 digits is more than a year of any kind.
+    let seconds = text.len() > 12 ? pauses.LONGEST : text.to_int() ?? 0
+    return seconds > pauses.LONGEST / 1_000 ? pauses.LONGEST : seconds * 1_000
+  }
+  let ms = until(text, now) ?? -1
+  ms < 0 ? none : ms > pauses.LONGEST ? pauses.LONGEST : ms
+}
+
+// ================================================================ the three forms of a date
+
+let MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+let DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+let LONG_DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+// RFC 9110, 5.6.7: servers write the first form, and programs read all three.
+private fn until(text: String, now: time.Time) -> Int? {
+  if text.len() > 40 {
+    return none
+  }
+  // The spaces between two words don't matter: a day under 10 has two before it in
+  // the third form.
+  var w: List[String] = []
+  for word in text.split(" ") {
+    if word != "" {
+      w.push(word)
+    }
+  }
+
+  // Fri, 31 Dec 1999 23:59:59 GMT
+  if w.len() == 6 and w[5] == "GMT" and w[0].ends_with(",") and DAYS.contains(w[0].slice(0, w[0].len() - 1)) and w[1].len() == 2 and w[3].len() == 4 {
+    return ms_to(now, w[3], w[2], w[1], w[4])
+  }
+
+  // Friday, 31-Dec-99 23:59:59 GMT: a year more than 50 years away is in the past.
+  if w.len() == 4 and w[3] == "GMT" and w[0].ends_with(",") and LONG_DAYS.contains(w[0].slice(0, w[0].len() - 1)) {
+    let d = w[1].split("-")
+    if d.len() != 3 or d[0].len() != 2 or d[2].len() != 2 or not are_digits(d[2]) {
+      return none
+    }
+    let short = d[2].to_int() ?? 0
+    let year = now.year() / 100 * 100 + short
+    return ms_to(now, "{year > now.year() + 50 ? year - 100 : year}", d[1], d[0], w[2])
+  }
+
+  // Fri Dec 31 23:59:59 1999
+  if w.len() == 5 and DAYS.contains(w[0]) and w[2].len() <= 2 and w[4].len() == 4 {
+    return ms_to(now, w[4], w[1], w[2], w[3])
+  }
+  none
+}
+
+private fn ms_to(now: time.Time, year: String, month: String, day: String, clock: String) -> Int? {
+  let c = clock.split(":")
+  if not are_digits(year) or not are_digits(day) or c.len() != 3 {
+    return none
+  }
+  for part in c {
+    if part.len() < 1 or part.len() > 2 or not are_digits(part) {
+      return none
+    }
+  }
+  if c[1].len() + c[2].len() < 4 {
+    return none
+  }
+  let y = year.to_int() ?? 0
+  let m = place_of(month)
+  let d = day.to_int() ?? 0
+  let hour = c[0].to_int() ?? 0
+  let minute = c[1].to_int() ?? 0
+  let second = c[2].to_int() ?? 0
+  // 60 is a leap second.
+  if m == 0 or d < 1 or d > time.days_in_month(y, m) or hour > 23 or minute > 59 or second > 60 {
+    return none
+  }
+  // A year far away may be more than a Time can hold.
+  if y < now.year() - 1 or y > now.year() + 2 {
+    return y < now.year() ? 0 : pauses.LONGEST
+  }
+  let ms = time.date_time(y, m, d, hour, minute, second).unix_ms() - now.unix_ms()
+  ms < 0 ? 0 : ms
+}
+
+private fn place_of(month: String) -> Int {
+  for i in 0..MONTHS.len() {
+    if MONTHS[i] == month {
+      return i + 1
+    }
+  }
+  0
+}
+
+private fn are_digits(text: String) -> Bool {
+  for i in 0..text.len() {
+    if text.byte(i) < 48 or text.byte(i) > 57 {
+      return false
+    }
+  }
+  true
+}

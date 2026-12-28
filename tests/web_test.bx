@@ -1,0 +1,60 @@
+/*
+  web_test: the answers of web servers, and what a hostile one can write.
+*/
+
+import math
+import retry
+import time
+import web.retry_after
+
+fn test_statuses() {
+  for code in [200, 204, 301, 400, 401, 404, 409, 422, 501] {
+    assert_eq(said(code, "5"), "fine")
+  }
+  assert_eq(said(503, "5"), "the server answered 503 503 5000")
+  assert_eq(said(429, ""), "the server answered 429 429 -")
+  assert_eq(said(500, "soon"), "the server answered 500 500 -")
+  assert_eq(said(503, "Thu, 01 Jan 1970 00:00:00 GMT"), "the server answered 503 503 0")
+}
+
+private fn said(code: Int, header: String) -> String {
+  match retry.check_status(code, header) {
+    ok -> "fine"
+    err(e) -> "{e.message} {e.fields["status"] ?? "-"} {e.fields["retry_ms"] ?? "-"}"
+  }
+}
+
+fn test_waits() {
+  let now = time.date_time(2026, 12, 28, 12, 0, 0)
+  let cases = {
+    "120": 120_000, " 0 ": 0, "007": 7_000, "31536000": 31_536_000_000, "31536001": 31_536_000_000, "99999999999999999999999999": 31_536_000_000,
+    "": -1, "-1": -1, "1.5": -1, "1 2": -1, "+5": -1, "5s": -1, "é": -1,
+    "Mon, 28 Dec 2026 12:01:00 GMT": 60_000, "Monday, 28-Dec-26 12:01:00 GMT": 60_000, "Mon Dec 28 12:01:00 2026": 60_000, "Fri Jan  1 12:00:00 2027": 345_600_000,
+    "Fri, 31 Dec 1999 23:59:59 GMT": 0, "Friday, 31-Dec-99 23:59:59 GMT": 0, "Friday, 31-Dec-76 23:59:59 GMT": 31_536_000_000, "Friday, 31-Dec-77 23:59:59 GMT": 0,
+    "Fri, 31 Dec 9999 23:59:59 GMT": 31_536_000_000, "Fri, 31 Dec 0000 23:59:59 GMT": 0, "Mon, 28 Dec 2026 11:59:60 GMT": 0,
+    // Not dates.
+    "Mon, 28 Dec 2026 12:01:00 EST": -1, "Mon, 31 Feb 2027 12:01:00 GMT": -1, "Mon, 00 Jan 2027 12:01:00 GMT": -1, "Mon, 28 Dez 2026 12:01:00 GMT": -1,
+    "Mon, 28 Dec 2026 24:00:00 GMT": -1, "Mon, 28 Dec 2026 12:60:00 GMT": -1, "Mon, 28 Dec 2026 12:00:61 GMT": -1, "Mon, 28 Dec 2026 12:1:00 GMT": -1,
+    "Mon, 28 Dec 2026 12:01 GMT": -1, "Mon, 28 Dec 2026 12:01:0x GMT": -1, "Mon, 2x Dec 2026 12:01:00 GMT": -1, "Monday, 28-Dec-2026 12:01:00 GMT": -1, "Monday, 28 Dec 26 12:01:00 GMT": -1,
+  }
+  for header in cases.keys() {
+    assert_eq("{header}: {retry_after.wait_at(header, now) ?? -1}", "{header}: {cases[header] ?? 0}")
+  }
+  assert_eq("{retry.wait_of("5") ?? -1}", "5000")
+}
+
+// Whatever a server writes, nothing stops the program, and no wait is longer than a
+// year.
+fn test_any_header() {
+  let pieces = ["Mon", "Monday", ",", " ", "  ", "28", "9", "Dec", "2026", "99999", "-", ":", "12:00:00", "00:00", "GMT", "é", "\0", "0", "31-Dec-99", "\t", "-1", "Feb", "29", "2262", "1677"]
+  let now = time.now()
+  for _ in 0..20_000 {
+    var header = ""
+    for _ in 0..math.random_int(0, 9) {
+      header += pieces[math.random_int(0, pieces.len() - 1)]
+    }
+    let ms = retry_after.wait_at(header, now) ?? 0
+    assert(ms >= 0 and ms <= 31_536_000_000, header)
+  }
+  assert_eq("{retry.wait_of("Mon, ".repeat(1_000_000)) ?? -1}", "-1")
+}

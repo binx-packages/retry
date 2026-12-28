@@ -1,0 +1,101 @@
+/*
+  go_test: the same answers as the Go packages. tools/compare/go writes the files.
+*/
+
+import fs
+import helping
+import json
+import retry
+import sharing.breaker
+import time
+import web.retry_after
+
+fn rows(name: String) -> List[String] {
+  let text = fs.read("tests/data/{name}.txt") catch e { panic(e.message) }
+  text.trim().split("\n")
+}
+
+fn test_pauses() {
+  for row in rows("pauses") {
+    let w = row.split(" ")
+    let first = w[1].to_int() ?? 0
+    let factor = w[2].to_float() ?? 0.0
+    let p = match w[0] {
+      "constant" -> retry.constant(first)
+      "linear" -> retry.linear(first)
+      "fibonacci" -> retry.fibonacci(first)
+      _ -> retry.exponential(first).factor(factor)
+    }
+    let ours = p.forever().longest(1 << 62).pauses(20)
+    assert_eq(ours.len(), 20)
+    for i in 0..20 {
+      let theirs = w[3 + i].to_int() ?? -1
+      // cenkalti rounds each pause down before it makes the next one from it; ours
+      // never gets longer than a year.
+      let off = theirs < 31_536_000_000 ? theirs - ours[i] : 31_536_000_000 - ours[i]
+      assert(off <= 0 and off >= -(theirs / 1_000_000 + 1), "{row}: pause {i + 1} is {ours[i]}")
+    }
+  }
+}
+
+fn test_headers() {
+  let now = time.date_time(2026, 12, 28, 12, 0, 0)
+  var read = 0
+  for row in rows("headers") {
+    let cut = row.find(" ") ?? 0
+    let wait = row.slice(0, cut).to_int() ?? 0
+    let header: String = json.decode(row.slice(cut + 1, row.len())) catch e { panic(e.message) }
+    if row.contains("GMX") {
+      // Go takes any three letters for a zone there, and counts them as GMT.
+      continue
+    }
+    // Ours never waits longer than a year.
+    assert_eq("{row}: {retry_after.wait_at(header, now) ?? -1}", "{row}: {wait < 31_536_000_000 ? wait : 31_536_000_000}")
+    read += wait >= 0 ? 1 : 0
+  }
+  assert(read > 1_500, "{read}")
+}
+
+fn test_status() {
+  let theirs = rows("status")[0].split(" ")
+  for code in 0..1000 {
+    // 408 is ours: the server says itself that the request may come again.
+    assert_eq("{code} {retry.is_worth_it(code)}", "{code} {theirs.contains("{code}") or code == 408}")
+  }
+}
+
+fn test_breaker() -> ! {
+  for row in rows("breaker") {
+    let w = row.split(" ")
+    let clock = helping.hands()
+    let b = retry.breaker().after_failures(w[0].to_int() ?? 0).rest(w[1].to_int() ?? 0).probes(w[2].to_int() ?? 0).clock(clock.now)
+    var open: List[breaker.Pass] = []
+    for i in 3..w.len() {
+      let step = w[i].split("=")
+      if step[0].starts_with("t") {
+        clock.go(step[0].slice(1, step[0].len()).to_int() ?? 0)
+      } else if step[0] == "in" {
+        open.push(b.ask()?)
+      } else if step[0] == "no" {
+        match b.ask() {
+          ok(_) -> assert(false, "{row}: step {i - 2} goes in")
+          err(_) -> {}
+        }
+      } else {
+        let good = step[0].starts_with("good")
+        let place = step[0].slice(good ? 4 : 3, step[0].len()).to_int() ?? 0
+        if good {
+          open[place].worked()
+        } else {
+          let failed: Int! = Unavailable("failed")
+          let _ = failed catch e {
+            open[place].failed(e)
+            0
+          }
+        }
+        let _ = open.remove_at(place)
+      }
+      assert_eq("step {i - 2}: {b.state().text()}", "step {i - 2}: {step[1]}")
+    }
+  }
+}

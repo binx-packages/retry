@@ -1,0 +1,122 @@
+/*
+  retry: tries again, with pauses.
+
+    import retry
+
+    let price = retry.run(fn() => ask_price())?
+
+    let calls = retry.exponential(200).tries(5).longest(10_000).within(60_000)
+    let page = calls.run(fn() => fetch(url))?
+
+  Only failures of the kind Unavailable are tried again, unless you say otherwise: a
+  mistake stays one, however often it's repeated. When it's over, you get the failure
+  of the last try.
+
+  This file is the door. In rules: kinds, marks (what a failure says about trying
+  again), pauses (the arithmetic) and policy (the settings, and running). In sharing:
+  budget and breaker, which all processes of a program share, and window (what the
+  breaker counts with). In web: the rules for the answers of web servers.
+*/
+
+import rules.marks
+import rules.pauses
+import web.retry_after
+
+export rules.kinds.{Jitter, Kind}
+export rules.policy.{Again, Course, Policy}
+export sharing.breaker.{Breaker, Pass, State}
+export sharing.budget.{Budget}
+export sharing.window.{Recent}
+
+// ================================================================ in one line
+
+// 4 tries, with pauses of about 0.2, 0.4 and 0.8 seconds.
+fn run[T](work: fn() -> T!) -> T! {
+  exponential(200).run(work)
+}
+
+// As Laravel's helper: so many tries, with `ms` milliseconds between them.
+fn times[T](n: Int, ms: Int, work: fn() -> T!) -> T! {
+  constant(ms).tries(n).run(work)
+}
+
+// ================================================================ the kinds of pauses
+
+// Each pause twice the one before: 200, 400, 800, ... `factor` says otherwise. By
+// chance, half of it to all of it is waited.
+fn exponential(first_ms: Int) -> Policy {
+  policy.make(pauses.Exponential, first_ms, []).jitter(kinds.Half)
+}
+
+// 200, 200, 400, 600, 1000, 1600, ...: slower than `exponential`. With the same chance.
+fn fibonacci(first_ms: Int) -> Policy {
+  policy.make(pauses.Fibonacci, first_ms, []).jitter(kinds.Half)
+}
+
+// 200, 400, 600, 800, ... With the same chance.
+fn linear(first_ms: Int) -> Policy {
+  policy.make(pauses.Linear, first_ms, []).jitter(kinds.Half)
+}
+
+// Always the same pause.
+fn constant(ms: Int) -> Policy {
+  policy.make(pauses.Constant, ms, [])
+}
+
+// These pauses, and one try more than there are pauses. With more tries, the last
+// pause repeats.
+fn listed(ms: List[Int]) -> Policy {
+  for one in ms {
+    if one < 0 {
+      panic("retry: a pause can't be {one}")
+    }
+  }
+  policy.make(pauses.Listed, 0, ms).tries(ms.len() + 1)
+}
+
+// Your own rule: it gets how many tries failed, and the last failure.
+fn computed(pause: fn(Int, Error) -> Int) -> Policy {
+  policy.make_computed(pause)
+}
+
+// ================================================================ what a failure says
+
+// This failure isn't tried again, whatever its kind: `return retry.give_up(e)`.
+fn give_up(e: Error) -> Error {
+  marks.give_up(e)
+}
+
+// This failure is worth another try in `ms` milliseconds: `return retry.after(e, 5_000)`.
+fn after(e: Error, ms: Int) -> Error {
+  marks.after(e, ms)
+}
+
+// ================================================================ shared by all processes
+
+// At most 20 new tries for 100 first ones, over the whole program: see `Budget`.
+fn budget() -> Budget {
+  budget.make()
+}
+
+// Stops asking a service that fails all the time: see `Breaker`.
+fn breaker() -> Breaker {
+  breaker.make()
+}
+
+// ================================================================ web servers
+
+// Fails with Unavailable for a status that is worth another try, with the wait of
+// its Retry-After header ("" when there is none).
+fn check_status(code: Int, header: String) -> ! {
+  retry_after.check_status(code, header)?
+}
+
+// Whether a status is worth another try: 408, 429, and 500 and above without 501.
+fn is_worth_it(code: Int) -> Bool {
+  retry_after.is_worth_it(code)
+}
+
+// A Retry-After header in milliseconds, or `none`.
+fn wait_of(header: String) -> Int? {
+  retry_after.wait_of(header)
+}

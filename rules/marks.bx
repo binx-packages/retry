@@ -1,0 +1,50 @@
+/*
+  marks: what a failure itself says about trying again. It goes in its fields, so
+  that any package can say it without importing this one.
+*/
+
+import rules.kinds.{Kind}
+
+// How many milliseconds to wait: `limit` and other packages write it too.
+let WAIT = "retry_ms"
+
+// "no": trying again is no use.
+let AGAIN = "retry"
+
+// A failure whatever its kind, that isn't tried again.
+fn give_up(e: Error) -> Error {
+  marked(e, AGAIN, "no")
+}
+
+// A failure that says when to try again: in `ms` milliseconds.
+fn after(e: Error, ms: Int) -> Error {
+  marked(e, WAIT, "{ms > 0 ? ms : 0}")
+}
+
+fn marked(e: Error, name: String, value: String) -> Error {
+  var out = e
+  out.fields[name] = value
+  out
+}
+
+fn is_final(e: Error) -> Bool {
+  (e.fields[AGAIN] ?? "") == "no"
+}
+
+// The wait that a failure names, or -1.
+fn named_wait(e: Error) -> Int {
+  let ms = (e.fields[WAIT] ?? "").to_int() ?? -1
+  ms < 0 ? -1 : ms
+}
+
+fn kind_of(e: Error) -> Kind {
+  match e.kind {
+    Unavailable -> kinds.Unavailable
+    Conflict -> kinds.Conflict
+    Failed -> kinds.Failed
+    NotFound -> kinds.NotFound
+    Invalid -> kinds.Invalid
+    Unauthorized -> kinds.Unauthorized
+    Forbidden -> kinds.Forbidden
+  }
+}

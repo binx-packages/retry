@@ -1,0 +1,13 @@
+[package]
+name = "speed"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+backoff = "0.4"
+backon = "1"
+httpdate = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1

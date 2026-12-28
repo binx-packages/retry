@@ -1,0 +1,69 @@
+/*
+  window: how many calls there were in the last while, and how many failed. The time
+  is cut in 10 slots, each with one number that all processes change: which turn of
+  the ten it's from, its calls, and its failures.
+*/
+
+import shared
+
+let SLOTS = 10
+
+// The largest count that fits in its 20 bits.
+let MOST = 1_048_575
+
+type Recent {
+  calls: Int
+  failures: Int
+}
+
+fn make() -> List[shared.Number] {
+  var out: List[shared.Number] = []
+  for _ in 0..SLOTS {
+    out.push(shared.number(0))
+  }
+  out
+}
+
+// `slot` is the time divided by the length of a slot.
+fn add(numbers: List[shared.Number], slot: Int, failed: Bool) {
+  let n = numbers[slot % SLOTS]
+  let turn = turn_of(slot)
+  while true {
+    let was = n.get()
+    var calls = 0
+    var failures = 0
+    if was >> 40 == turn {
+      calls = (was >> 20) & MOST
+      failures = was & MOST
+    }
+    if calls == MOST {
+      // The same share with room for more.
+      calls = calls / 2
+      failures = failures / 2
+    }
+    if n.swap(was, (turn << 40) | ((calls + 1) << 20) | (failures + (failed ? 1 : 0))) {
+      return
+    }
+  }
+}
+
+// Of the last ten slots, `slot` included.
+fn sums(numbers: List[shared.Number], slot: Int) -> Recent {
+  var calls = 0
+  var failures = 0
+  for i in 0..SLOTS {
+    let was = numbers[i].get()
+    // The slot of the last ten that has this place.
+    let its = slot - (slot - i) % SLOTS
+    if was >> 40 == turn_of(its) {
+      calls += (was >> 20) & MOST
+      failures += was & MOST
+    }
+  }
+  Recent(calls, failures)
+}
+
+// Never 0, which is a number that nobody used.
+private fn turn_of(slot: Int) -> Int {
+  (slot / SLOTS) % 4_000_000 + 1
+}

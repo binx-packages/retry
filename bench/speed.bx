@@ -1,0 +1,87 @@
+/*
+  speed: what trying again costs besides the work and the pauses, beside the same in
+  Go (bench/go) and Rust (bench/rust).
+
+    binx run bench/speed.bx                 as a program is built by default
+    binx run --unchecked bench/speed.bx     tuned
+
+  Each line has a name, the best time of several turns in ns, and a number that must
+  be the same in the three languages.
+*/
+
+import retry
+import time
+
+let CALLS = 200_000
+
+// The best time of a turn, for one of its calls.
+fn show(name: String, work: fn() -> Int) {
+  var best = 1 << 62
+  var sum = 0
+  for _ in 0..15 {
+    let start = time.now_ns()
+    sum = work()
+    let took = time.now_ns() - start
+    best = took < best ? took : best
+  }
+  print("{name}\t{(best.to_float() / CALLS.to_float()).fixed(1)}\t{sum}")
+}
+
+// Fails unless the number of the try is `good`.
+@noinline
+fn work(n: Int, good: Int) -> Int! {
+  if n < good {
+    return Unavailable("down")
+  }
+  n
+}
+
+fn total(p: retry.Policy, good: Int) -> Int {
+  var sum = 0
+  for _ in 0..CALLS {
+    sum += p.run_with(fn(n) => work(n, good)) catch 0
+  }
+  sum
+}
+
+fn main() {
+  let p = retry.exponential(100).tries(5)
+  let direct = retry.constant(0).tries(5)
+  let b = retry.breaker()
+  let budget = retry.budget().at_once(1_000_000)
+  let failed: List[Error] = failures()
+  show("works the first time", fn() => total(p, 1))
+  show("works the fourth time, without pauses", fn() => total(direct, 4))
+  show("works the first time, with a budget", fn() => total(p.budget(budget), 1))
+  show("one pause of ten, by chance", fn() -> Int {
+    var bad = 0
+    for i in 0..CALLS {
+      let ms = p.forever().pause_after(i % 10 + 1, failed[0]) ?? -1
+      bad += ms < 50 or ms > 51_200 ? 1 : 0
+    }
+    bad
+  })
+  show("a call through a breaker", fn() -> Int {
+    var sum = 0
+    for _ in 0..CALLS {
+      sum += b.run(fn() => work(1, 1)) catch 0
+    }
+    sum
+  })
+  show("a Retry-After date", fn() -> Int {
+    var sum = 0
+    for _ in 0..CALLS {
+      sum += retry.wait_of("Fri, 31 Dec 1999 23:59:59 GMT") ?? 1
+    }
+    sum
+  })
+}
+
+fn failures() -> List[Error] {
+  var out: List[Error] = []
+  let _ = work(1, 2) catch e {
+    out.push(e)
+    0
+  }
+  out
+}

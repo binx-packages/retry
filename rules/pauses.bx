@@ -1,0 +1,49 @@
+/*
+  pauses: how long to wait before each new try, in milliseconds. Pause 1 comes
+  after the first try. A number that would be too large stays at a year.
+*/
+
+import math
+
+enum Shape {
+  Constant
+  Linear
+  Exponential
+  Fibonacci
+  Listed
+}
+
+// A year.
+let LONGEST = 31_536_000_000
+
+// first, 2 x first, 3 x first, ...
+fn linear(first: Int, n: Int) -> Int {
+  first == 0 ? 0 : n >= LONGEST / first ? LONGEST : first * n
+}
+
+// first, first x factor, first x factor x factor, ...
+fn exponential(first: Int, factor: Float, n: Int) -> Int {
+  let ms = first.to_float() * math.pow(factor, (n - 1).to_float())
+  // Not a number: 0 times what is too large.
+  first == 0 ? 0 : ms < LONGEST.to_float() ? ms.to_int() ?? LONGEST : LONGEST
+}
+
+// first, first, 2 x first, 3 x first, 5 x first, 8 x first, ...
+fn fibonacci(first: Int, n: Int) -> Int {
+  var a = 0
+  var b = first
+  for _ in 1..n {
+    let next = a + b
+    a = b
+    b = next
+    if b >= LONGEST or b == 0 {
+      break
+    }
+  }
+  b < LONGEST ? b : LONGEST
+}
+
+// Any whole number from `low` to `high`, both included.
+fn between(low: Int, high: Int) -> Int {
+  high <= low ? low : math.random_int(low, high)
+}

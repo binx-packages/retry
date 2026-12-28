@@ -1,0 +1,318 @@
+/*
+  sharing_test: the budget and the breaker, alone and by many processes at once.
+*/
+
+import helping.{failing, field, hands, told}
+import math
+import retry
+import shared
+import sharing.window
+import time
+
+private fn caught(got: Int!) -> Error {
+  var out: List[Error] = []
+  let _ = got catch e {
+    out.push(e)
+    0
+  }
+  out[0]
+}
+
+// ================================================================ budget
+
+fn test_a_budget() {
+  let h = hands()
+  let b = retry.budget().percent(20).at_once(3).per_minute(60).clock(h.now)
+  assert_eq("{b.left()} {b.spend()} {b.spend()} {b.left()} {b.spend()} {b.spend()} {b.left()}", "3 true true 1 true false 0")
+  // One comes back each second.
+  h.go(999)
+  assert_eq(b.spend(), false)
+  h.go(1)
+  assert_eq("{b.left()} {b.spend()} {b.spend()}", "1 true false")
+  // Five first tries allow one more.
+  for _ in 0..4 {
+    b.earn()
+  }
+  assert_eq(b.spend(), false)
+  b.earn()
+  assert_eq("{b.spend()} {b.spend()}", "true false")
+  // Never more than it holds.
+  for _ in 0..1_000 {
+    b.earn()
+  }
+  assert_eq(b.left(), 3)
+}
+
+fn test_a_policy_with_a_budget() {
+  let h = hands()
+  let b = retry.budget().at_once(5).percent(0).per_minute(1).clock(h.now)
+  let p = retry.constant(1).tries(4).budget(b).clock(h.now, h.sleep)
+  let count = shared.number(0)
+  var last = ""
+  for _ in 0..10 {
+    let got = p.run(fn() => failing(1_000, count))
+    last = "{field(got, "retry_budget")} {field(got, "tries")}"
+  }
+  // 10 first tries, and only 5 more.
+  assert_eq("{count.get()} {last} {b.left()}", "15 empty - 0")
+}
+
+// Of thousands that fail together, few try again.
+fn test_an_outage() {
+  let b = retry.budget().percent(10).at_once(20).per_minute(1)
+  let p = retry.constant(5).tries(5).budget(b)
+  let count = shared.number(0)
+  let done: Channel[Int] = channel()
+  for _ in 0..50 {
+    spawn many(p, count, done)
+  }
+  for _ in 0..50 {
+    let _ = done.receive()
+  }
+  let more = count.get() - 5_000
+  assert(more >= 480 and more <= 525, "{more}")
+}
+
+fn many(p: retry.Policy, count: shared.Number, done: Channel[Int]) {
+  for _ in 0..100 {
+    let _ = p.run(fn() => failing(1 << 40, count)) catch 0
+  }
+  done.send(1)
+}
+
+// ================================================================ breaker
+
+fn test_a_breaker() {
+  let h = hands()
+  let changes: Channel[String] = channel(100)
+  let b = retry.breaker().after_failures(3).rest(1_000).clock(h.now).notice(fn(was, now) => changes.send("{was.text()} to {now.text()}"))
+  let count = shared.number(0)
+  for _ in 0..2 {
+    let _ = b.run(fn() => failing(9, count)) catch 0
+  }
+  assert_eq("{b.state().text()} {b.failures_in_a_row()}", "closed 2")
+  // One that works starts the count again.
+  let _ = b.run(fn() -> Int! => 1) catch 0
+  assert_eq(b.failures_in_a_row(), 0)
+  for _ in 0..3 {
+    let _ = b.run(fn() => failing(9, count)) catch 0
+  }
+  assert_eq("{b.state().text()} {count.get()}", "open 5")
+
+  // Nothing goes through, and the failure says until when.
+  h.go(400)
+  let refused = b.run(fn() => failing(9, count))
+  assert_eq("{told(refused)} {field(refused, "retry_ms")} {count.get()}", "FAIL the breaker is open: the service failed too often 600 5")
+  h.go(600)
+  assert_eq(b.state().text(), "half-open")
+  let _ = b.run(fn() => failing(9, count)) catch 0
+  assert_eq("{b.state().text()} {count.get()}", "open 6")
+  h.go(1_000)
+  assert_eq("{told(b.run(fn() -> Int! => 5))} {b.state().text()} {b.failures_in_a_row()}", "5 closed 0")
+  changes.close()
+  var all: List[String] = []
+  for one in changes {
+    all.push(one)
+  }
+  assert_eq(all, ["closed to open", "open to half-open", "half-open to open", "open to half-open", "half-open to closed"])
+}
+
+fn test_probes() -> ! {
+  let h = hands()
+  let b = retry.breaker().after_failures(1).rest(1_000).probes(2).clock(h.now)
+  let late = b.ask()?
+  b.ask()?.failed(caught(Unavailable("x")))
+  h.go(1_000)
+  let one = b.ask()?
+  let two = b.ask()?
+  h.go(100)
+  assert_eq(field(b.run(fn() -> Int! => 1), "retry_ms"), "900")
+  // A call from before says nothing about now.
+  late.failed(caught(Unavailable("x")))
+  one.worked()
+  assert_eq(b.state().text(), "half-open")
+  two.worked()
+  assert_eq(b.state().text(), "closed")
+  // Nor do those of a round that is over.
+  one.failed(caught(Unavailable("x")))
+  late.worked()
+  assert_eq("{b.state().text()} {b.failures_in_a_row()}", "closed 0")
+
+  // Probes that never come back make place after a rest.
+  b.open()
+  h.go(1_000)
+  let _ = b.ask()?
+  let _ = b.ask()?
+  assert_eq(told(b.run(fn() -> Int! => 1)), "FAIL the breaker is open: the service failed too often")
+  h.go(1_000)
+  b.ask()?.worked()
+  b.ask()?.worked()
+  assert_eq(b.state().text(), "closed")
+}
+
+fn test_which_failures_count() -> ! {
+  let h = hands()
+  let b = retry.breaker().after_failures(1).rest(1_000).clock(h.now)
+  b.ask()?.failed(caught(NotFound("x")))
+  assert_eq(b.state().text(), "closed")
+  let strict = b.on([retry.NotFound])
+  strict.ask()?.failed(caught(NotFound("x")))
+  // Other settings count for themselves.
+  assert_eq("{b.state().text()} {strict.state().text()}", "closed open")
+  let own = b.when(fn(e) => e.message == "bad")
+  own.ask()?.failed(caught(Unavailable("x")))
+  assert_eq(own.state().text(), "closed")
+  own.ask()?.failed(caught(Invalid("bad")))
+  assert_eq(own.state().text(), "open")
+
+  // Neither good nor bad: another probe goes in instead.
+  let deaf = b.ignore(fn(e) => e.message == "stopped")
+  deaf.ask()?.failed(caught(Unavailable("stopped")))
+  assert_eq(deaf.state().text(), "closed")
+  deaf.open()
+  h.go(1_000)
+  let probe = deaf.ask()?
+  assert_eq(told(deaf.run(fn() -> Int! => 1)), "FAIL the breaker is open: the service failed too often")
+  probe.failed(caught(Unavailable("stopped")))
+  assert_eq("{told(deaf.run(fn() -> Int! => 1))} {deaf.state().text()}", "1 closed")
+  // Its round is over.
+  probe.failed(caught(Unavailable("stopped")))
+  assert_eq(deaf.state().text(), "closed")
+}
+
+fn test_by_hand() {
+  let b = retry.breaker().rest(1_000)
+  b.open()
+  b.open()
+  assert_eq(b.state().text(), "open")
+  b.close()
+  b.close()
+  assert_eq(b.state().text(), "closed")
+}
+
+fn test_a_share_of_the_calls() -> ! {
+  let h = hands()
+  let b = retry.breaker().after_failures(0).after_share(50, 10, 10_000).rest(1_000).clock(h.now)
+  assert_eq("{retry.breaker().recent().calls}", "0")
+  for i in 0..9 {
+    let p = b.ask()?
+    if i % 2 == 0 {
+      p.failed(caught(Unavailable("x")))
+    } else {
+      p.worked()
+    }
+  }
+  // 5 of 9, and 10 are needed.
+  assert_eq("{b.state().text()} {b.recent().calls} {b.recent().failures}", "closed 9 5")
+  // All of them are forgotten after ten seconds.
+  h.go(9_000)
+  assert_eq(b.recent().calls, 9)
+  h.go(1_000)
+  assert_eq(b.recent().calls, 0)
+  for _ in 0..5 {
+    b.ask()?.worked()
+  }
+  for _ in 0..4 {
+    b.ask()?.failed(caught(Unavailable("x")))
+  }
+  assert_eq(b.state().text(), "closed")
+  b.ask()?.failed(caught(Unavailable("x")))
+  assert_eq(b.state().text(), "open")
+  h.go(1_000)
+  b.ask()?.worked()
+  assert_eq("{b.state().text()} {b.recent().calls}", "closed 0")
+}
+
+// Against a list of every call, which is slow and surely right.
+fn test_the_window_against_a_list() -> ! {
+  for _ in 0..20 {
+    let h = hands()
+    let b = retry.breaker().after_failures(0).after_share(100, 1_000_000, 5_000).clock(h.now)
+    var calls: List[Int] = []
+    var bad: List[Int] = []
+    for _ in 0..200 {
+      h.go(math.random_int(0, 3) == 0 ? math.random_int(0, 2_000) : math.random_int(0, 20))
+      let failed = math.random_int(0, 1) == 0
+      let pass = b.ask()?
+      if failed {
+        pass.failed(caught(Unavailable("x")))
+        bad.push(h.now() / 500)
+      } else {
+        pass.worked()
+      }
+      calls.push(h.now() / 500)
+      let r = b.recent()
+      assert_eq("{r.calls} {r.failures}", "{since(calls, h.now() / 500)} {since(bad, h.now() / 500)}")
+    }
+  }
+}
+
+private fn since(slots: List[Int], now: Int) -> Int {
+  var n = 0
+  for s in slots {
+    n += s > now - 10 ? 1 : 0
+  }
+  n
+}
+
+fn test_a_policy_with_a_breaker() {
+  let h = hands()
+  let b = retry.breaker().after_failures(3).clock(h.now)
+  let p = retry.constant(10).tries(9).breaker(b).clock(h.now, h.sleep)
+  let count = shared.number(0)
+  let got = p.run(fn() => failing(99, count))
+  // Once it's open, it gives up at once: it doesn't wait for the rest.
+  assert_eq("{told(got)} {count.get()} {field(got, "retry_ms")} {field(got, "retry")}", "FAIL the breaker is open: the service failed too often 3 29990 -")
+  assert_eq(h.slept(), [10, 10, 10])
+  h.go(30_000)
+  assert_eq("{told(p.run(fn() -> Int! => 7))} {b.state().text()}", "7 closed")
+}
+
+// Many processes, one breaker: few calls after the first failures, and one probe.
+fn test_a_breaker_of_many() {
+  let b = retry.breaker().after_failures(10).rest(10_000)
+  let count = shared.number(0)
+  let done: Channel[Int] = channel()
+  for _ in 0..50 {
+    spawn hammer(b, count, done)
+  }
+  for _ in 0..50 {
+    let _ = done.receive()
+  }
+  // At most those that were inside when it opened, and one after each rest.
+  let n = count.get()
+  assert(n >= 10 and n <= 65, "{n}")
+}
+
+fn hammer(b: retry.Breaker, count: shared.Number, done: Channel[Int]) {
+  for _ in 0..25 {
+    let _ = b.run(fn() -> Int! {
+      time.sleep(1)
+      failing(1 << 40, count)
+    }) catch 0
+    time.sleep(1_000)
+  }
+  done.send(1)
+}
+
+// More calls than a slot can count: the share stays.
+fn test_a_full_slot() {
+  let numbers = window.make()
+  for i in 0..1_048_576 {
+    window.add(numbers, 25, i % 4 == 0)
+  }
+  let r = window.sums(numbers, 25)
+  assert_eq("{r.calls} {r.failures}", "524288 131072")
+}
+
+// ================================================================ wrong settings
+
+// test-panic: the percentage of a budget goes from 0 to 1000, not -1
+fn test_a_wrong_budget() {
+  let _ = retry.budget().percent(-1)
+}
+
+// test-panic: the probes of a breaker goes from 1 to 31, not 32
+fn test_a_wrong_breaker() {
+  let _ = retry.breaker().probes(32)
+}

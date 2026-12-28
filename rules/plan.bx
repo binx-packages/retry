@@ -1,0 +1,82 @@
+/*
+  plan: the pauses of a policy: their rule, their part by chance, and their limits.
+*/
+
+import rules.marks
+import rules.pauses.{Shape}
+
+type Plan {
+  shape: Shape
+  // In milliseconds, as all times here.
+  first: Int
+  multiplier: Float = 2.0
+  list: List[Int] = []
+  computed: (fn(Int, Error) -> Int)? = none
+
+  longest: Int = 30_000
+  // The longest wait to accept from a failure.
+  patience: Int = 60_000
+
+  // The part of a pause that is waited, in percent, and milliseconds beside it.
+  low: Int = 100
+  high: Int = 100
+  beside: Int = 0
+  wandering: Bool = false
+}
+
+// Pause `n`, without its part by chance nor a limit.
+fn plain(p: Plan, n: Int, e: Error) -> Int {
+  match p.computed {
+    some(work) -> {
+      let ms = work(n, e)
+      return ms < 0 ? 0 : ms
+    }
+    none -> {}
+  }
+  match p.shape {
+    Linear -> pauses.linear(p.first, n)
+    Exponential -> pauses.exponential(p.first, p.multiplier, n)
+    Fibonacci -> pauses.fibonacci(p.first, n)
+    Listed -> p.list.len() == 0 ? 0 : p.list[n <= p.list.len() ? n - 1 : p.list.len() - 1]
+    Constant -> p.first
+  }
+}
+
+// So short that chance can't make it longer than the longest: at the limit, pauses
+// are still spread.
+fn capped(p: Plan, ms: Int) -> Int {
+  let room = p.longest > p.beside ? p.longest - p.beside : 0
+  let most = p.high > 100 ? room * 100 / p.high : room
+  ms < most ? ms : most
+}
+
+// Pause `n`, with its part by chance. -1 for a named wait that is too long.
+fn pause(p: Plan, n: Int, e: Error) -> Int {
+  let named = marks.named_wait(e)
+  if named > p.patience {
+    return -1
+  }
+  let chance = p.wandering or p.low < p.high or p.beside > 0
+  if named >= 0 {
+    // Never earlier than it says, and not all at the same moment.
+    return named + (chance ? pauses.between(0, named / 10) : 0)
+  }
+  if p.wandering {
+    return wander(p, n)
+  }
+  let ms = capped(p, plain(p, n, e))
+  let part = pauses.between(ms * p.low / 100, ms * p.high / 100)
+  let out = part + (p.beside > 0 ? pauses.between(-p.beside, p.beside) : 0)
+  out > 0 ? out : 0
+}
+
+// Each pause from the first to three times the one before. After some steps its
+// chances no longer change.
+private fn wander(p: Plan, n: Int) -> Int {
+  let first = capped(p, p.first)
+  var ms = first
+  for _ in 0..(n < 40 ? n : 40) {
+    ms = pauses.between(first, capped(p, ms * 3))
+  }
+  ms
+}

@@ -1,0 +1,345 @@
+/*
+  breaker: asks nothing of a service that fails all the time. After so many failures
+  it opens, as the one in a house does: for a while every call fails at once, without
+  reaching the service. Then it lets a few through, and closes when they work.
+
+  All processes share it. Its state is one number. While it's closed, that is 0 or
+  less, and another one each time that it closes. Else it has three: when it may be
+  tried (or since when it is), how many probes went in, and how many of those worked.
+*/
+
+import rules.kinds.{Kind}
+import rules.marks
+import shared
+import sharing.window.{Recent}
+import time
+
+enum State {
+  // All calls go through.
+  Closed = "closed"
+  // None does.
+  Open = "open"
+  // A few do, to see whether it works again.
+  HalfOpen = "half-open"
+}
+
+type Breaker {
+  private state_of: shared.Number
+  private failures: shared.Number
+  private calls: List[shared.Number] = []
+
+  private row: Int = 5
+  private share: Int = 0
+  private of_least: Int = 0
+  private slot_ms: Int = 0
+  private rest_ms: Int = 30_000
+  private probes_needed: Int = 1
+
+  private kinds: List[Kind] = [kinds.Unavailable]
+  private bad: (fn(Error) -> Bool)? = none
+  private ignored: (fn(Error) -> Bool)? = none
+  private notices: List[fn(State, State)] = []
+  private now: (fn() -> Int)? = none
+
+  // ================================================================ settings
+
+  // Opens after so many failures without a success between them. 5 unless you say
+  // otherwise, 0 for never.
+  fn after_failures(self, n: Int) -> Breaker {
+    var b = fresh(self)
+    b.row = in_range(n, 0, 1_000_000, "the failures in a row")
+    b
+  }
+
+  // Opens also when so many percent of the calls failed in the last `ms`
+  // milliseconds, of at least `calls`.
+  fn after_share(self, percent: Int, calls: Int, ms: Int) -> Breaker {
+    var b = fresh(self)
+    b.share = in_range(percent, 1, 100, "the percentage")
+    b.of_least = in_range(calls, 1, 1_000_000, "the calls")
+    b.slot_ms = in_range(ms, 1_000, 86_400_000, "the time in ms") / window.SLOTS
+    b.calls = window.make()
+    b
+  }
+
+  // How long it stays open. 30 seconds unless you say otherwise.
+  fn rest(self, ms: Int) -> Breaker {
+    var b = fresh(self)
+    b.rest_ms = in_range(ms, 1, 86_400_000, "the rest in ms")
+    b
+  }
+
+  // How many calls have to work, after its rest, before it closes; also how many may
+  // go in together then. 1 unless you say otherwise.
+  fn probes(self, n: Int) -> Breaker {
+    var b = fresh(self)
+    b.probes_needed = in_range(n, 1, 31, "the probes")
+    b
+  }
+
+  // The kinds of failure that count, instead of only Unavailable. The others mean
+  // that the service answered.
+  fn on(self, kinds: List[Kind]) -> Breaker {
+    var b = fresh(self)
+    b.kinds = kinds
+    b
+  }
+
+  // Your own rule instead: whether a failure counts.
+  fn when(self, bad: fn(Error) -> Bool) -> Breaker {
+    var b = fresh(self)
+    b.bad = bad
+    b
+  }
+
+  // Failures that say nothing about the service: neither good nor bad.
+  fn ignore(self, ignored: fn(Error) -> Bool) -> Breaker {
+    var b = fresh(self)
+    b.ignored = ignored
+    b
+  }
+
+  // Runs each time the state changes, with the old one and the new one.
+  fn notice(self, tell: fn(State, State)) -> Breaker {
+    var b = fresh(self)
+    b.notices.push(tell)
+    b
+  }
+
+  // Another clock, in milliseconds, for tests.
+  fn clock(self, now_ms: fn() -> Int) -> Breaker {
+    var b = fresh(self)
+    b.now = now_ms
+    b
+  }
+
+  // ================================================================ using it
+
+  // Runs `work`, or fails at once with Unavailable while it's open. The failure says
+  // in `e.fields["retry_ms"]` when it may go through.
+  fn run[T](self, work: fn() -> T!) -> T! {
+    let pass = self.ask()?
+    let got: T! = work()
+    match got {
+      ok(_) -> pass.worked()
+      err(e) -> pass.failed(e)
+    }
+    got
+  }
+
+  // For work that isn't one function: ask first, and tell the pass how it went.
+  fn ask(self) -> Pass! {
+    while true {
+      let s = self.state_of.get()
+      if s <= 0 {
+        return Pass(self, s)
+      }
+      let now = clock_ms(self)
+      let since = s >> 10
+      let started = (s >> 5) & 31
+      if now < since {
+        return refused(since - now)
+      }
+      // The first probe after the rest, or probes that never came back.
+      if started == 0 or (started >= self.probes_needed and now - since >= self.rest_ms) {
+        if self.state_of.swap(s, (now << 10) | 32) {
+          if started == 0 {
+            tell(self, Open, HalfOpen)
+          }
+          return Pass(self, now)
+        }
+      } else if started >= self.probes_needed {
+        return refused(since + self.rest_ms - now)
+      } else if self.state_of.swap(s, s + 32) {
+        return Pass(self, since)
+      }
+    }
+  }
+
+  fn state(self) -> State {
+    let s = self.state_of.get()
+    s <= 0 ? Closed : clock_ms(self) < s >> 10 ? Open : HalfOpen
+  }
+
+  // How many calls failed since the last one that worked.
+  fn failures_in_a_row(self) -> Int {
+    self.failures.get()
+  }
+
+  // The calls and the failures of the time that `after_share` looks at.
+  fn recent(self) -> Recent {
+    self.slot_ms == 0 ? Recent(0, 0) : window.sums(self.calls, clock_ms(self) / self.slot_ms)
+  }
+
+  // Opens it by hand, for its rest.
+  fn open(self) {
+    let was = self.state()
+    let _ = self.state_of.set((clock_ms(self) + self.rest_ms) << 10)
+    if was != Open {
+      tell(self, was, Open)
+    }
+  }
+
+  // Closes it by hand.
+  fn close(self) {
+    let was = self.state()
+    forget(self)
+    let _ = self.state_of.set(-clock_ms(self))
+    if was != Closed {
+      tell(self, was, Closed)
+    }
+  }
+}
+
+// ================================================================ what a pass tells
+
+private fn counts(b: Breaker, e: Error) -> Bool {
+  match b.bad {
+    some(bad) -> bad(e)
+    none -> b.kinds.contains(marks.kind_of(e))
+  }
+}
+
+private fn is_ignored(b: Breaker, e: Error) -> Bool {
+  match b.ignored {
+    some(ignored) -> ignored(e)
+    none -> false
+  }
+}
+
+// A call that went in while it was closed. When it opened meanwhile, the call says
+// nothing new.
+private fn closed_call(b: Breaker, round: Int, good: Bool) {
+  if b.state_of.get() != round {
+    return
+  }
+  if b.slot_ms > 0 {
+    window.add(b.calls, clock_ms(b) / b.slot_ms, not good)
+  }
+  if good {
+    if b.failures.get() != 0 {
+      let _ = b.failures.set(0)
+    }
+    return
+  }
+  let row = b.failures.add(1)
+  if (b.row > 0 and row >= b.row) or too_many(b) {
+    if b.state_of.swap(round, (clock_ms(b) + b.rest_ms) << 10) {
+      tell(b, Closed, Open)
+    }
+  }
+}
+
+private fn too_many(b: Breaker) -> Bool {
+  let r = b.recent()
+  b.share > 0 and r.calls >= b.of_least and r.failures * 100 >= r.calls * b.share
+}
+
+// A probe. When its round is over, it says nothing new.
+private fn probed(b: Breaker, round: Int, good: Bool) {
+  while true {
+    let s = b.state_of.get()
+    if s >> 10 != round {
+      return
+    }
+    if not good {
+      if b.state_of.swap(s, (clock_ms(b) + b.rest_ms) << 10) {
+        tell(b, HalfOpen, Open)
+        return
+      }
+    } else if (s & 31) + 1 >= b.probes_needed {
+      forget(b)
+      if b.state_of.swap(s, -round) {
+        tell(b, HalfOpen, Closed)
+        return
+      }
+    } else if b.state_of.swap(s, s + 1) {
+      return
+    }
+  }
+}
+
+// A probe that says nothing: another one may go in instead.
+private fn unasked(b: Breaker, round: Int) {
+  while true {
+    let s = b.state_of.get()
+    if s >> 10 != round or b.state_of.swap(s, s - 32) {
+      return
+    }
+  }
+}
+
+private fn forget(b: Breaker) {
+  let _ = b.failures.set(0)
+  for n in b.calls {
+    let _ = n.set(0)
+  }
+}
+
+private fn tell(b: Breaker, was: State, now: State) {
+  for f in b.notices {
+    f(was, now)
+  }
+}
+
+private fn clock_ms(b: Breaker) -> Int {
+  match b.now {
+    some(now) -> now()
+    none -> time.now_ms()
+  }
+}
+
+// A call that a breaker let through. Tell it once how the call went.
+type Pass {
+  private of: Breaker
+  // The state while the breaker was closed, 0 or less; else when the round of probes
+  // started.
+  private round: Int
+
+  fn worked(self) {
+    self.tell(true)
+  }
+
+  // It looks at the failure to see whether it counts.
+  fn failed(self, e: Error) {
+    if is_ignored(self.of, e) {
+      if self.round > 0 {
+        unasked(self.of, self.round)
+      }
+      return
+    }
+    self.tell(not counts(self.of, e))
+  }
+
+  private fn tell(self, good: Bool) {
+    if self.round <= 0 {
+      closed_call(self.of, self.round, good)
+    } else {
+      probed(self.of, self.round, good)
+    }
+  }
+}
+
+fn make() -> Breaker {
+  Breaker(shared.number(0), shared.number(0))
+}
+
+// Other settings count for themselves.
+private fn fresh(b: Breaker) -> Breaker {
+  var out = b
+  out.state_of = shared.number(0)
+  out.failures = shared.number(0)
+  out.calls = b.calls.len() > 0 ? window.make() : []
+  out
+}
+
+private fn refused(ms: Int) -> Pass! {
+  Unavailable("the breaker is open: the service failed too often", {marks.WAIT: "{ms}", marks.AGAIN: "no"})
+}
+
+private fn in_range(n: Int, least: Int, most: Int, what: String) -> Int {
+  if n < least or n > most {
+    panic("retry: {what} of a breaker goes from {least} to {most}, not {n}")
+  }
+  n
+}

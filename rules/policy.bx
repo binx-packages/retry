@@ -1,0 +1,500 @@
+/*
+  policy: when to try again, how long to wait before that, and when to stop. A
+  policy is a value: each setting gives a changed copy, and one policy can be used
+  by any number of processes at once.
+*/
+
+import process
+import rules.kinds.{Jitter, Kind}
+import rules.marks
+import rules.pauses.{Shape}
+import rules.plan.{Plan}
+import sharing.breaker.{Breaker}
+import sharing.budget.{Budget}
+import time
+
+// What a notice tells, before the pause that comes before a new try.
+type Again {
+  error: Error
+  // How many tries failed until now, and how many there can be (0: no end).
+  tries: Int
+  of: Int
+  pause_ms: Int
+  // Since the first try started.
+  elapsed_ms: Int
+}
+
+type Policy {
+  private plan: Plan
+
+  private most_tries: Int = 4
+  private within_ms: Int = 0
+  private try_ms: Int = 0
+
+  private kinds: List[Kind] = [kinds.Unavailable]
+  private tries_by_kind: Map[String, Int] = {}
+  private wanted: (fn(Error) -> Bool)? = none
+  private notices: List[fn(Again)] = []
+  private keeps_all: Bool = false
+
+  private shared_budget: Budget? = none
+  private shared_breaker: Breaker? = none
+
+  private now: (fn() -> Int)? = none
+  private pause_by: (fn(Int))? = none
+
+  // ================================================================ how often, how long
+
+  // How many times in all, the first one included. 1 never tries again.
+  fn tries(self, n: Int) -> Policy {
+    if n < 1 {
+      panic("retry: {n} tries can't be: 1 is a single one, and `forever()` has no end")
+    }
+    var p = self
+    p.most_tries = n
+    p
+  }
+
+  // Until it works, or something else ends it: `within`, a kind of failure that
+  // isn't tried again, or the process is stopped.
+  fn forever(self) -> Policy {
+    var p = self
+    p.most_tries = 0
+    p
+  }
+
+  // No pause is longer than this, its part by chance included. 30 seconds unless
+  // you say otherwise.
+  fn longest(self, ms: Int) -> Policy {
+    var p = self
+    p.plan.longest = not_below(ms, 0, "the longest pause")
+    p
+  }
+
+  // The most for everything together: no new try starts later than this after the
+  // first one. A try that is running isn't cut: see `each_within`.
+  fn within(self, ms: Int) -> Policy {
+    var p = self
+    p.within_ms = not_below(ms, 1, "the time for all tries")
+    p
+  }
+
+  // The most for one try: it then stops, and counts as Unavailable. Each try runs in
+  // a process of its own.
+  fn each_within(self, ms: Int) -> Policy {
+    var p = self
+    p.try_ms = not_below(ms, 1, "the time for one try")
+    p
+  }
+
+  // What each pause of `exponential` is multiplied by to get the next. 2 unless you
+  // say otherwise.
+  fn factor(self, by: Float) -> Policy {
+    if not (by >= 1.0 and by <= 1_000.0) {
+      panic("retry: the factor goes from 1 to 1000, not {by}")
+    }
+    var p = self
+    p.plan.multiplier = by
+    p
+  }
+
+  // The longest wait to accept from a failure that names one: with a longer one it
+  // gives up at once. A minute unless you say otherwise.
+  fn patience(self, ms: Int) -> Policy {
+    var p = self
+    p.plan.patience = not_below(ms, 0, "the patience")
+    p
+  }
+
+  // ================================================================ chance
+
+  fn jitter(self, how: Jitter) -> Policy {
+    var p = match how {
+      Exact -> self.jitter_between(100, 100)
+      Half -> self.jitter_between(50, 100)
+      Full -> self.jitter_between(0, 100)
+      Around -> self.jitter_between(50, 150)
+      Wandering -> self.jitter_between(100, 100)
+    }
+    p.plan.wandering = how == kinds.Wandering
+    p.plan.beside = 0
+    p
+  }
+
+  // Any part of the pause between these two, in percent: (90, 110) is a tenth less
+  // to a tenth more.
+  fn jitter_between(self, low: Int, high: Int) -> Policy {
+    if low < 0 or high < low or high > 1_000 {
+      panic("retry: jitter goes from a low percentage to a higher one, up to 1000, not from {low} to {high}")
+    }
+    var p = self
+    p.plan.low = low
+    p.plan.high = high
+    p.plan.wandering = false
+    p
+  }
+
+  // Up to `ms` milliseconds less or more, besides the rest.
+  fn jitter_ms(self, ms: Int) -> Policy {
+    var p = self
+    p.plan.beside = not_below(ms, 0, "the jitter")
+    p
+  }
+
+  // ================================================================ which failures
+
+  // The kinds of failure that are worth another try, instead of only Unavailable.
+  fn on(self, kinds: List[Kind]) -> Policy {
+    var p = self
+    p.kinds = kinds
+    p
+  }
+
+  // Every kind.
+  fn on_any(self) -> Policy {
+    self.on([kinds.Unavailable, kinds.Conflict, kinds.Failed, kinds.NotFound, kinds.Invalid, kinds.Unauthorized, kinds.Forbidden])
+  }
+
+  // Your own rule instead: whether a failure is worth another try.
+  fn when(self, wanted: fn(Error) -> Bool) -> Policy {
+    var p = self
+    p.wanted = wanted
+    p
+  }
+
+  // Fewer tries for one kind of failure, which count for all the tries too.
+  fn tries_for(self, kind: Kind, n: Int) -> Policy {
+    var p = self
+    p.tries_by_kind[kind.text()] = not_below(n, 1, "the tries for a kind")
+    p
+  }
+
+  // ================================================================ telling, and sharing
+
+  // Runs before each pause. Several can be given.
+  fn notice(self, tell: fn(Again)) -> Policy {
+    var p = self
+    p.notices.push(tell)
+    p
+  }
+
+  // The failure at the end says in its message what the tries before it said.
+  fn history(self) -> Policy {
+    var p = self
+    p.keeps_all = true
+    p
+  }
+
+  fn budget(self, b: Budget) -> Policy {
+    var p = self
+    p.shared_budget = b
+    p
+  }
+
+  fn breaker(self, b: Breaker) -> Policy {
+    var p = self
+    p.shared_breaker = b
+    p
+  }
+
+  // Another clock, in milliseconds, and another way to wait, for tests.
+  fn clock(self, now_ms: fn() -> Int, sleep: fn(Int)) -> Policy {
+    var p = self
+    p.now = now_ms
+    p.pause_by = sleep
+    p
+  }
+
+  // ================================================================ running
+
+  /*
+    Runs `work` until it works, and gives what it gave. When it's over, the failure
+    is that of the last try, with its kind.
+  */
+  fn run[T](self, work: fn() -> T!) -> T! {
+    self.run_with(fn(_) => work())
+  }
+
+  // The same for work that wants the number of the try: 1, 2, 3, ...
+  fn run_with[T](self, work: fn(Int) -> T!) -> T! {
+    let since = begin(self)
+    match self.one(work, 1) {
+      ok(v) -> v
+      err(e) -> self.rest(step(Course(self, 0, since, {}, []), e, false)?, work)
+    }
+  }
+
+  // The tries after the first one, which seldom come.
+  private fn rest[T](self, from: Course, work: fn(Int) -> T!) -> T! {
+    var course = from
+    while true {
+      match self.one(work, course.tries + 1) {
+        ok(v) -> return v
+        err(e) -> course = step(course, e, false)?
+      }
+    }
+  }
+
+  // Runs `work` until `good` says yes to what it gives. When it's over, gives the
+  // last value, good or not: look at it.
+  fn run_until[T](self, work: fn() -> T!, good: fn(T) -> Bool) -> T! {
+    var course = self.start()
+    while true {
+      match self.one(fn(_) => work(), 1) {
+        ok(v) -> {
+          if good(v) {
+            return v
+          }
+          match step(course, unavailable("not yet"), true) {
+            ok(next) -> course = next
+            err(_) -> return v
+          }
+        }
+        err(e) -> course = course.again(e)?
+      }
+    }
+  }
+
+  // For a loop of your own: see `Course`.
+  fn start(self) -> Course {
+    Course(self, 0, begin(self), {}, [])
+  }
+
+  // One try, through the breaker and within its time.
+  private fn one[T](self, work: fn(Int) -> T!, n: Int) -> T! {
+    match self.shared_breaker {
+      some(b) -> {
+        let pass = b.ask()?
+        let got: T! = self.timed(work, n)
+        match got {
+          ok(_) -> pass.worked()
+          err(e) -> pass.failed(e)
+        }
+        got
+      }
+      none -> self.timed(work, n)
+    }
+  }
+
+  private fn timed[T](self, work: fn(Int) -> T!, n: Int) -> T! {
+    if self.try_ms == 0 {
+      return work(n)
+    }
+    let answer: Channel[T!] = channel(1)
+    let p = spawn give(work, n, answer)
+    // When this process is stopped, so is its try.
+    let guard = spawn process.follow(process.current(), p)
+    let ended = p.wait_within(self.try_ms)
+    guard.stop()
+    match answer.receive_within(0) {
+      Message(got) -> return got
+      _ -> {}
+    }
+    match ended {
+      some(Crashed(why)) -> panic(why)
+      some(_) -> Unavailable("the try was stopped")
+      none -> {
+        p.stop()
+        Unavailable("the try took longer than {self.try_ms} ms")
+      }
+    }
+  }
+
+  // ================================================================ asking
+
+  /*
+    How long to wait after this failure, when `tries` have failed until now; `none`
+    when there should be no other try. For a queue that keeps the time of the next
+    try somewhere, for example. It doesn't look at `within`, nor at a budget.
+  */
+  fn pause_after(self, tries: Int, e: Error) -> Int? {
+    if (self.most_tries > 0 and tries >= self.most_tries) or not is_worth(self, e) {
+      return none
+    }
+    let ms = plan.pause(self.plan, tries, e)
+    ms < 0 ? none : ms
+  }
+
+  // The first `n` pauses without their part by chance, to see what a policy does.
+  // Those of `computed` get an Unavailable failure.
+  fn pauses(self, n: Int) -> List[Int] {
+    var out: List[Int] = []
+    for i in 0..n {
+      if self.most_tries == 0 or i + 1 < self.most_tries {
+        out.push(plan.capped(self.plan, plan.plain(self.plan, i + 1, unavailable(""))))
+      }
+    }
+    out
+  }
+}
+
+// ================================================================ the arithmetic
+
+private fn is_worth(p: Policy, e: Error) -> Bool {
+  if marks.is_final(e) {
+    return false
+  }
+  match p.wanted {
+    some(wanted) -> wanted(e)
+    none -> marks.named_wait(e) >= 0 or p.kinds.contains(marks.kind_of(e))
+  }
+}
+
+// A first try is about to start: when, if somebody will ask.
+private fn begin(p: Policy) -> Int {
+  match p.shared_budget {
+    some(b) -> b.earn()
+    none -> {}
+  }
+  p.within_ms > 0 or p.notices.len() > 0 ? clock_ms(p) : 0
+}
+
+private fn clock_ms(p: Policy) -> Int {
+  match p.now {
+    some(now) -> now()
+    none -> time.now_ms()
+  }
+}
+
+private fn wait(p: Policy, ms: Int) {
+  match p.pause_by {
+    some(sleep) -> sleep(ms)
+    none -> {
+      if ms > 0 {
+        time.sleep(ms)
+      }
+    }
+  }
+}
+
+// ================================================================ step by step
+
+/*
+  Where a run is, for a loop of your own:
+
+    var c = policy.start()
+    while true {
+      match connect() {
+        ok(conn) -> {
+          c = policy.start()       // it worked: from the first pause again
+          serve(conn)
+        }
+        err(e) -> c = c.again(e)?  // waits, or fails when it's over
+      }
+    }
+*/
+type Course {
+  private policy: Policy
+  // How many tries failed.
+  tries: Int
+  private since: Int
+  private by_kind: Map[String, Int]
+  private said: List[String]
+
+  // After a try that failed: waits, and gives the course with one more try. Fails
+  // with the same failure when there should be no other.
+  fn again(self, e: Error) -> Course! {
+    step(self, e, false)
+  }
+}
+
+// `surely`: worth another try whatever its kind.
+private fn step(c: Course, e: Error, surely: Bool) -> Course! {
+  let p = c.policy
+  let n = c.tries + 1
+  if not surely and not is_worth(p, e) {
+    return over(c, e, "")
+  }
+  if p.most_tries > 0 and n >= p.most_tries {
+    return over(c, e, "")
+  }
+
+  var by_kind = c.by_kind
+  if by_kind.len() > 0 or p.tries_by_kind.len() > 0 {
+    let kind = marks.kind_of(e).text()
+    let seen = (by_kind[kind] ?? 0) + 1
+    by_kind[kind] = seen
+    if seen >= (p.tries_by_kind[kind] ?? seen + 1) {
+      return over(c, e, "")
+    }
+  }
+
+  let ms = plan.pause(p.plan, n, e)
+  if ms < 0 {
+    return over(c, e, "")
+  }
+  let elapsed = p.within_ms > 0 or p.notices.len() > 0 ? clock_ms(p) - c.since : 0
+  if p.within_ms > 0 and elapsed + ms > p.within_ms {
+    return over(c, e, "")
+  }
+  match p.shared_budget {
+    some(b) -> {
+      if not b.spend() {
+        return over(c, e, "empty")
+      }
+    }
+    none -> {}
+  }
+
+  for tell in p.notices {
+    tell(Again(e, n, p.most_tries, ms, elapsed))
+  }
+  wait(p, ms)
+  var said = c.said
+  if p.keeps_all {
+    // The last ten: `forever` has no end.
+    said = said.len() < 10 ? said : said.slice(1, 10)
+    said.push(e.message)
+  }
+  Course(p, n, c.since, by_kind, said)
+}
+
+// The failure as it was, with how many tries there were when there was more than
+// one.
+private fn over(c: Course, e: Error, budget: String) -> Course! {
+  var out = e
+  let _ = out.fields.remove(marks.AGAIN)
+  if c.tries > 0 {
+    out.fields["tries"] = "{c.tries + 1}"
+  }
+  if budget != "" {
+    out.fields["retry_budget"] = budget
+  }
+  if c.said.len() > 0 {
+    out.message = "{out.message} (and before that: {c.said.join("; ")})"
+  }
+  out
+}
+
+// ================================================================ helpers
+
+private fn give[T](work: fn(Int) -> T!, n: Int, answer: Channel[T!]) {
+  answer.send(work(n))
+}
+
+// A failure as a value: `Unavailable(...)` alone only goes where a result goes.
+private fn unavailable(what: String) -> Error {
+  let failed: Int! = Unavailable(what)
+  var out: List[Error] = []
+  let _ = failed catch e {
+    out.push(e)
+    0
+  }
+  out[0]
+}
+
+private fn not_below(ms: Int, least: Int, what: String) -> Int {
+  if ms < least {
+    panic("retry: {what} can't be {ms}: {least} is the least")
+  }
+  ms > pauses.LONGEST ? pauses.LONGEST : ms
+}
+
+// What the door of the package makes a policy with.
+fn make(shape: Shape, first: Int, list: List[Int]) -> Policy {
+  Policy(Plan(shape, not_below(first, 0, "a pause"), list: list))
+}
+
+fn make_computed(pause: fn(Int, Error) -> Int) -> Policy {
+  Policy(Plan(pauses.Constant, 0, computed: pause))
+}

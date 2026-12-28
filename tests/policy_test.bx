@@ -1,0 +1,415 @@
+/*
+  policy_test: when it tries again, how long it waits, and when it stops.
+*/
+
+import helping.{Hands, failing, field, hands, told}
+import process
+import retry
+import shared
+import time
+
+private fn on(p: retry.Policy, h: Hands) -> retry.Policy {
+  p.clock(h.now, h.sleep)
+}
+
+// ================================================================ in one line
+
+fn test_in_one_line() {
+  let count = shared.number(0)
+  let start = time.now_ms()
+  assert_eq(told(retry.run(fn() => failing(3, count))), "4")
+  let took = time.now_ms() - start
+  // Half to all of 200, 400 and 800.
+  assert(took >= 700 and took <= 1_400, "{took}")
+  let more = shared.number(0)
+  assert_eq(told(retry.run(fn() => failing(4, more))), "FAIL down 4")
+
+  // As Laravel's: so many tries, always the same pause.
+  let third = shared.number(0)
+  let from = time.now_ms()
+  assert_eq(told(retry.times(3, 100, fn() => failing(2, third))), "3")
+  assert_eq(time.now_ms() - from, 200)
+}
+
+// ================================================================ pauses
+
+fn test_pauses() {
+  assert_eq(retry.exponential(200).tries(9).pauses(20), [200, 400, 800, 1_600, 3_200, 6_400, 12_800, 25_600])
+  assert_eq(retry.exponential(200).tries(9).factor(3.0).longest(5_000).pauses(5), [200, 600, 1_800, 5_000, 5_000])
+  assert_eq(retry.fibonacci(100).forever().pauses(8), [100, 100, 200, 300, 500, 800, 1_300, 2_100])
+  assert_eq(retry.linear(100).forever().pauses(4), [100, 200, 300, 400])
+  assert_eq(retry.constant(100).forever().pauses(3), [100, 100, 100])
+  assert_eq(retry.listed([1, 5, 9]).pauses(9), [1, 5, 9])
+  assert_eq(retry.listed([1, 5, 9]).tries(6).pauses(9), [1, 5, 9, 9, 9])
+  assert_eq(retry.listed([]).pauses(9), [])
+  assert_eq(retry.listed([]).tries(3).pauses(9), [0, 0])
+  assert_eq(retry.computed(fn(n, _) => n * n * 10 - 40).forever().pauses(4), [0, 0, 50, 120])
+
+  // Never too large for a number, and never slow.
+  let far = 1 << 62
+  for p in [retry.exponential(far), retry.fibonacci(far), retry.linear(far), retry.constant(far)] {
+    let all = p.forever().longest(far).pauses(5)
+    assert_eq(all[4], 31_536_000_000)
+  }
+  assert_eq(retry.linear(0).forever().pauses(2), [0, 0])
+  assert_eq(retry.exponential(0).forever().pauses(2), [0, 0])
+  assert_eq(retry.fibonacci(0).forever().pauses(3), [0, 0, 0])
+  let failed = unavailable("x")
+  for p in [retry.exponential(1), retry.fibonacci(1), retry.linear(1)] {
+    assert_eq("{p.forever().jitter(retry.Exact).pause_after(1 << 60, failed) ?? -1}", "30000")
+  }
+}
+
+private fn unavailable(what: String) -> Error {
+  caught(Unavailable(what))
+}
+
+private fn caught(got: Int!) -> Error {
+  var out: List[Error] = []
+  let _ = got catch e {
+    out.push(e)
+    0
+  }
+  out[0]
+}
+
+// The least and the most of many, and whether they're spread between.
+private fn spread(p: retry.Policy, n: Int) -> List[Int] {
+  let e = unavailable("x")
+  var least = 1 << 62
+  var most = 0
+  for _ in 0..2_000 {
+    let ms = p.pause_after(n, e) ?? -1
+    least = ms < least ? ms : least
+    most = ms > most ? ms : most
+  }
+  [least, most]
+}
+
+private fn assert_near(got: List[Int], low: Int, high: Int) {
+  let part = (high - low) / 20
+  assert(got[0] >= low and got[0] <= low + part and got[1] <= high and got[1] >= high - part, "{got[0]} to {got[1]}, not {low} to {high}")
+}
+
+fn test_jitter() {
+  let p = retry.constant(1_000).forever()
+  assert_near(spread(p, 1), 1_000, 1_000)
+  assert_near(spread(p.jitter(retry.Half), 1), 500, 1_000)
+  assert_near(spread(p.jitter(retry.Full), 1), 0, 1_000)
+  assert_near(spread(p.jitter(retry.Around), 1), 500, 1_500)
+  assert_near(spread(p.jitter_between(90, 110), 1), 900, 1_100)
+  assert_near(spread(p.jitter_ms(200), 1), 800, 1_200)
+  assert_near(spread(p.jitter(retry.Full).jitter_ms(200), 1), 0, 1_200)
+  assert_near(spread(p.jitter(retry.Wandering), 1), 1_000, 3_000)
+  let second = spread(p.jitter(retry.Wandering), 2)
+  assert(second[0] >= 1_000 and second[0] < 1_200 and second[1] > 7_500 and second[1] <= 9_000, "{second[0]} to {second[1]}")
+  assert_near(spread(p.jitter(retry.Wandering).jitter(retry.Exact), 2), 1_000, 1_000)
+  // By its text, as from a setting.
+  assert_near(spread(p.jitter("full"), 1), 0, 1_000)
+
+  // At the longest they are still spread, and never longer.
+  assert_near(spread(p.jitter(retry.Around).longest(900), 1), 300, 900)
+  assert_near(spread(p.jitter_ms(200).longest(900), 1), 500, 900)
+  assert_near(spread(p.jitter(retry.Wandering).longest(2_000), 50), 1_000, 2_000)
+  assert_near(spread(p.jitter_ms(200).longest(100), 1), 0, 200)
+}
+
+// ================================================================ when it stops
+
+fn test_tries() {
+  let h = hands()
+  for n in 1..6 {
+    let count = shared.number(0)
+    let got = on(retry.constant(10).tries(n), h).run(fn() => failing(100, count))
+    assert_eq("{told(got)} {count.get()} {field(got, "tries")}", "FAIL down {n} {n} {n == 1 ? "-" : "{n}"}")
+    assert_eq(h.slept().len(), n - 1)
+  }
+  let count = shared.number(0)
+  assert_eq(told(on(retry.constant(1).forever(), h).run(fn() => failing(500, count))), "501")
+}
+
+fn test_the_number_of_the_try() {
+  let h = hands()
+  let seen: Channel[Int] = channel(10)
+  let got = on(retry.constant(1), h).run_with(fn(n) -> Int! {
+    seen.send(n)
+    n < 3 ? Unavailable("x") : n * 10
+  })
+  assert_eq(told(got), "30")
+  assert_eq("{seen.receive() ?? 0} {seen.receive() ?? 0} {seen.receive() ?? 0}", "1 2 3")
+}
+
+fn test_all_the_time() {
+  let h = hands()
+  let count = shared.number(0)
+  let got = on(retry.constant(300).forever().within(1_000), h).run(fn() => failing(100, count))
+  // At 0, 300, 600 and 900: the next one would be at 1200.
+  assert_eq("{told(got)} {field(got, "tries")}", "FAIL down 4 4")
+  // By the clock of the computer.
+  let real = shared.number(0)
+  let _ = retry.constant(300).forever().within(1_000).run(fn() => failing(100, real)) catch 0
+  assert_eq(real.get(), 4)
+  // What a try takes counts too.
+  let slow = shared.number(0)
+  let _ = on(retry.constant(300).forever().within(1_000), h).run(fn() {
+    h.go(400)
+    failing(100, slow)
+  }) catch 0
+  assert_eq(slow.get(), 2)
+}
+
+fn test_time_for_one_try() {
+  let count = shared.number(0)
+  let start = time.now_ms()
+  let got = retry.constant(100).tries(3).each_within(1_000).run(fn() {
+    let n = count.add(1)
+    time.sleep(n < 3 ? 60_000 : 500)
+    n
+  })
+  assert_eq("{told(got)} {time.now_ms() - start}", "3 2700")
+  let late = retry.constant(100).tries(2).each_within(1_000).run(fn() {
+    time.sleep(60_000)
+    1
+  })
+  assert_eq(told(late), "FAIL the try took longer than 1000 ms")
+  // The failure of a try comes out as it is.
+  assert_eq(told(retry.constant(1).tries(2).each_within(1_000).run(fn() => failing(9, count))), "FAIL down 5")
+
+  // One that stops itself.
+  assert_eq(field(retry.run(fn() -> Int! => 1), "tries"), "it worked")
+  let stopped = retry.constant(1).tries(1).each_within(1_000).run(fn() {
+    process.current().stop()
+    time.sleep(10)
+    1
+  })
+  assert_eq(told(stopped), "FAIL the try was stopped")
+}
+
+// test-panic: broken inside
+fn test_a_crash_in_a_try_comes_out() {
+  let _ = retry.constant(1).each_within(1_000).run(fn() -> Int! {
+    panic("broken inside")
+  }) catch 0
+}
+
+// Stopping a process stops the try that it waits for.
+fn test_stopping() {
+  let count = shared.number(0)
+  let p = spawn work_for_long(count)
+  time.sleep(2_500)
+  p.stop()
+  p.wait()
+  let n = count.get()
+  time.sleep(10_000)
+  assert_eq("{n} {count.get()}", "3 3")
+}
+
+fn work_for_long(count: shared.Number) {
+  let _ = retry.constant(1).each_within(60_000).run(fn() -> Int! {
+    while true {
+      let _ = count.add(1)
+      time.sleep(1_000)
+    }
+  }) catch 0
+}
+
+// ================================================================ which failures
+
+fn test_kinds() {
+  let h = hands()
+  let p = on(retry.constant(1).tries(3), h)
+  let kinds = [retry.Unavailable, retry.Conflict, retry.Failed, retry.NotFound, retry.Invalid, retry.Unauthorized, retry.Forbidden]
+  for kind in kinds {
+    assert_eq("{kind.text()} {tries_of(p, kind)}", "{kind.text()} {kind == retry.Unavailable ? 3 : 1}")
+    assert_eq(tries_of(p.on([kind]), kind), 3)
+    assert_eq(tries_of(p.on([]), kind), 1)
+    assert_eq(tries_of(p.on_any(), kind), 3)
+    // A rule of your own is the only one.
+    assert_eq(tries_of(p.when(fn(e) => e.message == "it is conflict"), kind), kind == retry.Conflict ? 3 : 1)
+  }
+}
+
+private fn tries_of(p: retry.Policy, kind: retry.Kind) -> Int {
+  let count = shared.number(0)
+  let _ = p.run(fn() -> Int! {
+    let _ = count.add(1)
+    of_kind(kind)
+  }) catch 0
+  count.get()
+}
+
+private fn of_kind(kind: retry.Kind) -> Int! {
+  let what = "it is {kind.text()}"
+  match kind {
+    Unavailable -> Unavailable(what)
+    Conflict -> Conflict(what)
+    Failed -> error(what)
+    NotFound -> NotFound(what)
+    Invalid -> Invalid(what)
+    Unauthorized -> Unauthorized(what)
+    Forbidden -> Forbidden(what)
+  }
+}
+
+fn test_tries_for_a_kind() {
+  let h = hands()
+  let p = on(retry.constant(1).tries(6).on_any().tries_for(retry.Conflict, 2).tries_for(retry.Failed, 9), h)
+  assert_eq("{tries_of(p, retry.Conflict)} {tries_of(p, retry.Failed)} {tries_of(p, retry.NotFound)}", "2 6 6")
+  // Each kind counts for itself.
+  let got = p.run_with(fn(n) => of_kind(n % 4 == 0 ? retry.Conflict : retry.Failed))
+  assert_eq("{told(got)} {field(got, "tries")}", "FAIL it is failed 6")
+  let early = p.run_with(fn(n) => of_kind(n % 2 == 0 ? retry.Conflict : retry.Failed))
+  assert_eq("{told(early)} {field(early, "tries")}", "FAIL it is conflict 4")
+}
+
+// ================================================================ what a failure says
+
+fn test_giving_up() {
+  let h = hands()
+  let got = on(retry.constant(1).on_any().when(fn(_) => true), h).run(fn() -> Int! {
+    return retry.give_up(unavailable("the card was refused"))
+  })
+  assert_eq("{told(got)} {field(got, "tries")} {field(got, "retry")}", "FAIL the card was refused - -")
+}
+
+fn test_a_named_wait() {
+  let h = hands()
+  let p = on(retry.constant(1).tries(2), h)
+  // Whatever its kind.
+  let _ = p.run(fn() -> Int! {
+    return retry.after(caught(Conflict("later")), 7_000)
+  }) catch 0
+  assert_eq(h.slept(), [7_000])
+  // As other packages write it, and never under 0.
+  for text in ["0", "-5", "soon", "12"] {
+    let _ = p.run(fn() -> Int! => Unavailable("later", {"retry_ms": text})) catch 0
+  }
+  assert_eq(h.slept(), [0, 1, 1, 12])
+  assert_eq(retry.after(unavailable("x"), -9).fields["retry_ms"] ?? "", "0")
+  // Longer than its patience: at once, with the wait for who asks.
+  let got = p.run(fn() -> Int! => Unavailable("later", {"retry_ms": "60001"}))
+  assert_eq("{field(got, "retry_ms")} {h.slept().len()}", "60001 0")
+  let _ = p.patience(70_000).run(fn() -> Int! => Unavailable("later", {"retry_ms": "60001"})) catch 0
+  assert_eq(h.slept(), [60_001])
+  assert_eq("{p.pause_after(1, retry.after(unavailable("x"), 60_001)) ?? -1}", "-1")
+
+  // By chance a little later, never earlier.
+  let e = retry.after(unavailable("x"), 1_000)
+  for q in [p.jitter(retry.Half), p.jitter(retry.Wandering), p.jitter_ms(1)] {
+    var most = 0
+    for _ in 0..500 {
+      let ms = q.pause_after(1, e) ?? 0
+      assert(ms >= 1_000 and ms <= 1_100, "{ms}")
+      most = ms > most ? ms : most
+    }
+    assert(most > 1_050, "{most}")
+  }
+}
+
+fn test_asking_only() {
+  let p = retry.listed([5, 6])
+  let e = unavailable("x")
+  assert_eq("{p.pause_after(1, e) ?? -1} {p.pause_after(2, e) ?? -1} {p.pause_after(3, e) ?? -1}", "5 6 -1")
+  assert_eq("{p.pause_after(1, caught(Invalid("x"))) ?? -1}", "-1")
+}
+
+// ================================================================ telling
+
+fn test_notices() {
+  let h = hands()
+  let told_: Channel[String] = channel(10)
+  let count = shared.number(0)
+  let p = on(retry.linear(100).jitter(retry.Exact).tries(3), h).notice(fn(a) {
+    told_.send("{a.error.message}, {a.tries} of {a.of}, in {a.pause_ms}, after {a.elapsed_ms}")
+  }).notice(fn(_) {
+    told_.send("second")
+  })
+  let _ = p.run(fn() -> Int! {
+    h.go(7)
+    failing(9, count)
+  }) catch 0
+  told_.close()
+  var all: List[String] = []
+  for one in told_ {
+    all.push(one)
+  }
+  assert_eq(all, ["down 1, 1 of 3, in 100, after 7", "second", "down 2, 2 of 3, in 200, after 114", "second"])
+}
+
+fn test_history() {
+  let h = hands()
+  let count = shared.number(0)
+  let p = on(retry.constant(1).history(), h)
+  assert_eq(told(p.tries(3).run(fn() => failing(9, count))), "FAIL down 3 (and before that: down 1; down 2)")
+  assert_eq(told(p.tries(1).run(fn() => failing(9, count))), "FAIL down 4")
+  // No more than ten of them.
+  let more = shared.number(0)
+  assert_eq(told(p.tries(14).run(fn() => failing(99, more))), "FAIL down 14 (and before that: down 4; down 5; down 6; down 7; down 8; down 9; down 10; down 11; down 12; down 13)")
+}
+
+// ================================================================ until a value is good
+
+fn test_until() {
+  let h = hands()
+  let count = shared.number(0)
+  let p = on(retry.constant(10).tries(5), h)
+  let got = p.run_until(fn() -> Int! => count.add(1), fn(n) => n >= 3)
+  assert_eq("{told(got)} {h.slept().len()}", "3 2")
+  // The last one when it's over.
+  let last = p.run_until(fn() -> Int! => count.add(1), fn(_) => false)
+  assert_eq(told(last), "8")
+  // Failures as always.
+  let bad = p.run_until(fn() -> Int! => NotFound("no"), fn(_) => true)
+  assert_eq(told(bad), "FAIL no")
+  let few = shared.number(0)
+  assert_eq(told(p.run_until(fn() => failing(2, few), fn(_) => true)), "3")
+}
+
+// ================================================================ a loop of your own
+
+fn test_a_loop_of_your_own() -> ! {
+  let h = hands()
+  let p = on(retry.exponential(100).jitter(retry.Exact).tries(4), h)
+  var c = p.start()
+  let e = unavailable("x")
+  c = c.again(e)?
+  c = c.again(e)?
+  assert_eq("{c.tries}", "2")
+  // From the first pause again.
+  c = p.start()
+  c = c.again(e)?
+  assert_eq(h.slept(), [100, 200, 100])
+  c = c.again(e)?
+  c = c.again(e)?
+  match c.again(e) {
+    ok(_) -> assert(false)
+    err(last) -> assert_eq("{last.message} {last.fields["tries"] ?? ""}", "x 4")
+  }
+}
+
+// ================================================================ wrong settings
+
+// test-panic: 0 tries can't be: 1 is a single one, and `forever()` has no end
+fn test_no_tries() {
+  let _ = retry.constant(1).tries(0)
+}
+
+// test-panic: a pause can't be -1: 0 is the least
+fn test_a_pause_under_0() {
+  let _ = retry.constant(-1)
+}
+
+// test-panic: a pause can't be -2
+fn test_a_listed_pause_under_0() {
+  let _ = retry.listed([1, -2])
+}
+
+// test-panic: the factor goes from 1 to 1000, not 0.5
+fn test_a_factor_that_shrinks() {
+  let _ = retry.exponential(1).factor(0.5)
+}
+
+// test-panic: jitter goes from a low percentage to a higher one, up to 1000, not from 50 to 20
+fn test_jitter_backwards() {
+  let _ = retry.exponential(1).jitter_between(50, 20)
+}

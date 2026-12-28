@@ -1,0 +1,12 @@
+retry, a BinX package
+Copyright 2026 Israel Pereira and the BinX contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Used by the tests only, and made by the program in tools/compare/go: the pauses that
+github.com/cenkalti/backoff 5.0.3, github.com/sethvargo/go-retry 0.7.0 and
+github.com/hashicorp/go-retryablehttp 0.7.8 give (tests/data/pauses.txt), the statuses
+that go-retryablehttp tries again (tests/data/status.txt), what Go's net/http reads in
+random dates (tests/data/headers.txt), and what github.com/sony/gobreaker 2.4.0
+answers in random stories (tests/data/breaker.txt). No code of these is in this
+product.

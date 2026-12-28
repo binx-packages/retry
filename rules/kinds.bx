@@ -1,0 +1,35 @@
+/*
+  kinds: the kinds of failure, by names that can go in a list, and the ways to
+  spread pauses.
+*/
+
+// The kinds that BinX gives to failures, as in `return NotFound("...")`.
+enum Kind {
+  // Something that the program depends on is down: the only one that is tried
+  // again unless you say otherwise.
+  Unavailable = "unavailable"
+  Conflict = "conflict"
+  // What `error("...")` gives.
+  Failed = "failed"
+  NotFound = "not-found"
+  Invalid = "invalid"
+  Unauthorized = "unauthorized"
+  Forbidden = "forbidden"
+}
+
+/*
+  Where in its pause a program tries again, by chance. Without it, all those that
+  failed together come back together.
+*/
+enum Jitter {
+  // The whole pause, always.
+  Exact = "exact"
+  // From half of it to all of it.
+  Half = "half"
+  // From nothing to all of it: spreads the most.
+  Full = "full"
+  // From half of it to one and a half times.
+  Around = "around"
+  // From the first pause to three times the one before, whatever the rule says.
+  Wandering = "wandering"
+}

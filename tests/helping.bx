@@ -1,0 +1,64 @@
+/*
+  helping: what the tests share.
+*/
+
+import shared
+
+// Work that fails so many times, and then gives how often it was asked.
+fn failing(times: Int, count: shared.Number) -> Int! {
+  let n = count.add(1)
+  if n <= times {
+    return Unavailable("down {n}")
+  }
+  n
+}
+
+// What a result says: the value, or "FAIL " and the message.
+fn told(got: Int!) -> String {
+  match got {
+    ok(v) -> "{v}"
+    err(e) -> "FAIL {e.message}"
+  }
+}
+
+// A field of a failure, or "-".
+fn field[T](got: T!, name: String) -> String {
+  match got {
+    ok(_) -> "it worked"
+    err(e) -> e.fields[name] ?? "-"
+  }
+}
+
+// A clock that a test moves: `time.sleep` isn't used, and `slept` keeps the pauses.
+type Hands {
+  at: shared.Number
+  pauses: Channel[Int]
+
+  fn now(self) -> Int {
+    self.at.get()
+  }
+
+  fn sleep(self, ms: Int) {
+    self.pauses.send(ms)
+    let _ = self.at.add(ms)
+  }
+
+  fn go(self, ms: Int) {
+    let _ = self.at.add(ms)
+  }
+
+  // The pauses since the last question.
+  fn slept(self) -> List[Int] {
+    var out: List[Int] = []
+    while true {
+      match self.pauses.receive_within(0) {
+        Message(ms) -> out.push(ms)
+        _ -> return out
+      }
+    }
+  }
+}
+
+fn hands() -> Hands {
+  Hands(shared.number(1_000), channel(1_000))
+}
