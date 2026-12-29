@@ -1,6 +1,6 @@
 # retry
 
-Tries again, with pauses, for [BinX](https://binx-lang.org): a service that is down for a second, a database that starts, a server that says "not so fast". If you know Laravel's `retry()`, you know the start of it.
+Tries again, with pauses, for [BinX](https://binx-lang.org): a service that is down for a second, a database that starts, a server that says "not so fast". You say how often, how long, and which failures are worth it.
 
 ```binx
 import retry
@@ -49,7 +49,7 @@ It needs a BinX with `shared.number`.
 - [A budget for the whole program](#a-budget-for-the-whole-program)
 - [A breaker](#a-breaker)
 - [In your tests](#in-your-tests)
-- [Compared with Go, Rust and Laravel](#compared-with-go-rust-and-laravel)
+- [Compared with other libraries](#compared-with-other-libraries)
 - [Speed](#speed)
 - [Limits](#limits)
 - [Tests](#tests)
@@ -320,7 +320,7 @@ With `binx test --seed 1`, time is simulated: pauses pass at once, and chance is
 
 Without a seed, give a policy, a budget or a breaker your own clock: `policy.clock(now, sleep)`, where `now` gives milliseconds and `sleep` gets the pause, `budget.clock(now)` and `breaker.clock(now)`.
 
-## Compared with Go, Rust and Laravel
+## Compared with other libraries
 
 | | retry | Go: backoff v5, retry-go, go-retry, retryablehttp | Rust: backon, backoff, tokio-retry | Laravel |
 |---|---|---|---|---|
